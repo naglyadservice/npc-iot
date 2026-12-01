@@ -12,7 +12,7 @@ dependencies = [
 test = ["pytest>=8.0", "pytest-asyncio>=0.24"]
 
 [tool.uv.sources]
-mqttproto = { git = "https://github.com/naglyadservice/mqttproto", rev = "9f802fa94426b78eed3018620b2fbf0f0942c5d2" }
+mqttproto = { git = "https://github.com/naglyadservice/mqttproto", rev = "8a737c789bb55a5abdd8d7eb9fe2880f4488f236" }
 
 
 [tool.pytest.ini_options]

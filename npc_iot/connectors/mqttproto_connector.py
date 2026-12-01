@@ -1,9 +1,11 @@
 import asyncio
 import logging
+import sys
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from typing import AsyncIterator, Dict
 
+from anyio import ClosedResourceError
 from mqttproto import MQTTProtocolError, PropertyType, QoS
 from mqttproto.async_client import AsyncMQTTClient
 
@@ -97,27 +99,31 @@ class MqttprotoConnector(BaseConnector):
                 connection_task = asyncio.create_task(self._create_connection())
                 await connection_task
 
-            except* (
+            # Plain except clauses, not except*: under Nuitka an except* handler receives
+            # the bare exception instead of an exception group, so reading
+            # .exceptions raised AttributeError and ended the loop for good.
+            except (
                 OSError,
-                ConnectionRefusedError,
                 ConnectionError,
                 asyncio.TimeoutError,
                 asyncio.CancelledError,
-            ) as exc_group:
-                # asyncio.CancelledError needs here Because library may raise it on disconnect
+            ) as exc:
+                # asyncio.CancelledError is here because the library may raise it on disconnect
                 if not self._stop_event.is_set():
-                    exc = exc_group.exceptions[0]
-                    logging.warning(
+                    logger.warning(
                         f"MQTT connection failed: {exc.__class__.__name__}: {exc}. Reconnecting in 1s..."
                     )
                     await asyncio.sleep(1)
 
-            except* Exception as e:
-                if not self._stop_event.is_set():
-                    logger.exception(
-                        f"Unexpected error in MQTT connection manager: {e.__class__.__name__}: {e}"
-                    )
-                    await asyncio.sleep(1)
+            except BaseException as exc:  # includes (Base)ExceptionGroup from anyio task groups
+                if self._stop_event.is_set():
+                    return
+                if not isinstance(exc, Exception) and not isinstance(exc, BaseExceptionGroup):
+                    raise
+                logger.exception(
+                    f"Unexpected error in MQTT connection manager: {exc.__class__.__name__}: {exc}"
+                )
+                await asyncio.sleep(1)
 
     async def _create_connection(self):
         self._current_client = AsyncMQTTClient(**self._client_config)
@@ -162,8 +168,14 @@ class MqttprotoConnector(BaseConnector):
                 self._connected_event.clear()
 
         finally:
-            with suppress(Exception):
-                await self._current_client.__aexit__(None, None, None)
+            # Pass the exception on: with (None, None, None) the client tries a clean
+            # DISCONNECT first, which fails on a dead connection before its task group is
+            # closed. The leaked cancel scope then keeps re-delivering cancellation on
+            # every event loop iteration (100% CPU) after each broker restart.
+            # A requested stop cancels this task too; it still ends with a DISCONNECT.
+            exc_info = (None, None, None) if self._stop_event.is_set() else sys.exc_info()
+            with suppress(BaseException):
+                await self._current_client.__aexit__(*exc_info)
 
             self._current_client = None
             await self._subscription_tasks.aclose()
@@ -183,8 +195,11 @@ class MqttprotoConnector(BaseConnector):
             except asyncio.CancelledError:
                 pass
             except Exception as e:
-                # Benign teardown race: the probe re-subscribes as the client disconnects.
-                # The real-subscription reader suppresses the same error — mirror it here.
+                # Benign teardown race: the probe re-subscribes as the client disconnects,
+                # or its stream is closed with the connection. The real-subscription reader
+                # suppresses the same errors — mirror it here.
+                if isinstance(e, ClosedResourceError):
+                    return
                 if isinstance(e, MQTTProtocolError) and str(e).startswith(
                     "cannot perform this operation in the DISCONNECTED state"
                 ):
@@ -262,6 +277,9 @@ class MqttprotoConnector(BaseConnector):
                 pass
 
             except Exception as e:
+                # The connection is gone; the reader is restarted after reconnecting.
+                if isinstance(e, ClosedResourceError):
+                    return
                 if isinstance(e, MQTTProtocolError) and str(e).startswith(
                     "cannot perform this operation in the DISCONNECTED state"
                 ):
